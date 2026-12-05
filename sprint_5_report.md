@@ -3,7 +3,7 @@
 **Student:** Andrew Bowman  
 **Course:** CS 457 Computer Networks, Fall 2026  
 **Project:** Code-Breaker (Mastermind), `server.bowman.edu:8080`  
-**Video walkthrough:** `sprint_5_video_walkthrough.mp4` <!-- TODO: or paste a streamable link here -->  
+**Video walkthrough:** `sprint_5_video_walkthrough.mp4`
 **Degraded capture:** `sprint_5_degraded_network.pcap`
 
 ---
@@ -72,13 +72,23 @@ With the link condition active, the gap between a client's segment and the serve
 ### Client 1: abrupt disconnect
 
 ```text
-<!-- TODO: paste AB-Client1 output up to the "[Ctrl+C] Connection dropped abruptly (TCP RST)." line -->
+Enter 4 unique digits, or 'quit' to leave.
+Your guess:
+[Ctrl+C] Connection dropped abruptly (TCP RST).
+To rejoin, run within the grace period:
+  python3 client.py -i localhost -p 8080 -a Alice
 ```
 
 ### Server: ConnectionResetError caught, state preserved during the grace period
 
 ```text
-<!-- TODO: paste the server lines from "socket error: ConnectionResetError" through "Preserved state: ..." and "SEND -> P2 ... PLAYER_STATUS" -->
+13:58:28 [SERVER] Turn 3: Player 1 to move (120s)
+13:59:01 [SERVER] P1:Alice socket error: ConnectionResetError ([WinError 10054] An existing connection was forcibly closed by the remote host)
+13:59:01 [SERVER] P1:Alice departed (CONNECTION_LOST) during PLAYER_TURN
+13:59:01 [SERVER] FSM PLAYER_TURN -> PAUSED
+13:59:01 [SERVER] P1:Alice marked TEMPORARILY_DISCONNECTED; holding game state for 60s
+13:59:01 [SERVER] Preserved state: turn_id=3 active=P1 board=2 turns counters=[{"player_number":1,"attempt_count":1,"miss_turn":0},{"player_number":2,"attempt_count":1,"miss_turn":0}] turn_time_left=87s
+13:59:01 [SERVER] SEND -> P2:Bob PLAYER_STATUS {"event":"DISCONNECTED","player_number":1,"alias":"Alice","grace_seconds":60,"message":"Alice lost connection. Game paused; waiting up to 60s for them to rejoin."}
 ```
 
 The server does not crash and does not delete the room. It marks the player `TEMPORARILY_DISCONNECTED`, moves the FSM to `PAUSED`, freezes the turn timer, and keeps the board history, attempt counters and active turn in memory for 60 seconds. AB-Client2 is told through a `PLAYER_STATUS` message.
@@ -86,19 +96,40 @@ The server does not crash and does not delete the room. It marks the player `TEM
 ### Client 2: notified of the drop and the return
 
 ```text
-<!-- TODO: paste AB-Client2 output showing "[!] Alice lost connection..." and "[+] Alice is back." -->
+Waiting for Alice's guess... (turn 3)
+
+[!] Alice lost connection. Game paused; waiting up to 60s for them to rejoin.
+
+[+] Alice is back.
+
 ```
 
 ### Client 1: reconnect and STATE_RESUME
 
 ```text
-<!-- TODO: paste the re-launched AB-Client1 output showing the STATE_RESUME banner, the full board, scores and "YOUR TURN (turn N ...)" -->
+ STATE_RESUME: Game resumed. You are Player 2.
+====================================================
+----------------------------------------------------
+ Turn | Player         | Guess | Right | Moved
+----------------------------------------------------
+    1 | P1 Alice       | 1234  |   0   |   1
+    2 | P2 Bob         | 9876  |   0   |   3
+----------------------------------------------------
+ Score  P1 Alice: 1/10 attempts, 0 missed  |  P2 Bob: 1/10 attempts, 0 missed
+ Leaderboard (session)
+   #  Player               Wins  Guesses
+   1  Alice                   0        1
+   2  Bob                     0        1
 ```
 
 ### Server: socket re-attached
 
 ```text
-<!-- TODO: paste "Re-attached ... (session resumed)", "FSM PAUSED -> PLAYER_TURN", "Turn N resumed" and both STATE_RESUME lines -->
+13:59:16 [SERVER] Accepted connection from 127.0.0.1:60701
+13:59:16 [SERVER] RECV <- 127.0.0.1:60701 CONNECT {"alias":"Alice"}
+13:59:16 [SERVER] Re-attached 127.0.0.1:60701 to P1:Alice (session resumed)
+13:59:16 [SERVER] FSM PAUSED -> PLAYER_TURN
+13:59:16 [SERVER] Turn 3 resumed: Player 1 to move (87s)
 ```
 
 **Result:** after reconnecting, both clients show the same board, the same attempt counts, the same `turn_id` and the same active player as before the drop. Play continued on the interrupted turn with no state loss.
@@ -122,7 +153,7 @@ Silent link failures (100% loss, no FIN or RST) are detected by TCP keepalive (i
 
 ## B.1 Concurrency Model: `selectors` (single-threaded event loop)
 
-The server uses **non-blocking sockets multiplexed by `selectors.DefaultSelector`** (epoll on Linux) in a single thread. The listening socket and every client socket are registered with the selector. Each wake-up handles readable sockets (accept, or receive and reassemble frames), writable sockets (flush per-client outgoing buffers), and timers.
+The server uses **non-blocking sockets multiplexed by `selectors.DefaultSelector`** in a single thread. The listening socket and every client socket are registered with the selector. Each wake-up handles readable sockets (accept, or receive and reassemble frames), writable sockets (flush per-client outgoing buffers), and timers.
 
 ### Why not one thread per client?
 
@@ -183,7 +214,7 @@ The project uses only the Python standard library, so it runs on the minimal Alp
 - **Reconnect identity is alias-only.** Anyone who knows a dropped player's alias could take their seat during the 60 s window. A better design would issue a random session token in `GAME_START` and require it on reconnect.
 - **No automatic client reconnect.** The player must re-run `client.py`. The client could instead retry with exponential backoff and resend `CONNECT` itself.
 - **Closing a terminal window usually produces a FIN, not an RST**, so the server logs EOF rather than `ConnectionResetError`. Both are handled the same way, but the logs differ.
-- **Single game room.** The server hosts exactly one two-player game. Multiple rooms would need a room table keyed by room ID; the selector model would handle the extra sockets easily.
+- **Single game room.** The server hosts exactly one two-player game. Multiple rooms would need a room table keyed by room ID
 - **Grace period limited to active turns.** A drop at the rematch prompt still ends the session.
 - **Plaintext transport.** Messages are unencrypted JSON; wrapping the socket with `ssl` would protect aliases and moves on a real network.
-- **Roadblocks.** <!-- TODO: add 1-2 real issues you hit (e.g. CML DNS/DHCP config, Alpine Python setup, getting the capture on the right link) -->
+- **Roadblocks.** When setting up domains on my local machine I needed to insert bowman.edu on my laptop so 'server.bowman.edu' only resolves inside CML, where AB-R1 is the DNS server, so it can't be used from my laptop. For local testing I ran the client with `-i localhost`, and saved the hostname for CML. Because the client always resolves its `-i` argument through DNS instead of hard-coding an IP, the same code works in both places without changes.
