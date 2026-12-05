@@ -4,7 +4,7 @@ This module only deals with *framing* and *schema* validation.  Game rules
 (whose turn it is, whether a guess has unique digits, ...) live in game.py and
 server.py so that transport concerns stay separate from game concerns.
 
-Framing (docs/protocol_blueprint.md, "Option B"):
+Framing (docs/sprint_1_protocol.md, "Option B"):
     +----------------------+-------------------------------+
     | 4-byte big-endian    | UTF-8 encoded JSON object     |
     | unsigned length (N)  | of exactly N bytes            |
@@ -40,10 +40,13 @@ ERROR = "ERROR"
 DISCONNECT = "DISCONNECT"
 GAME_OVER = "GAME_OVER"
 REMATCH = "REMATCH"
+# Sprint 5: stateful disconnect / reconnect.
+PLAYER_STATUS = "PLAYER_STATUS"    # opponent dropped / came back
+STATE_RESUME = "STATE_RESUME"      # full game snapshot after a rejoin
 
 CLIENT_MESSAGES = frozenset({CONNECT, MOVE, DISCONNECT, REMATCH})
 SERVER_MESSAGES = frozenset({LOBBY_WAIT, GAME_START, STATE_UPDATE, ERROR,
-                             GAME_OVER})
+                             GAME_OVER, PLAYER_STATUS, STATE_RESUME})
 ALL_MESSAGES = CLIENT_MESSAGES | SERVER_MESSAGES
 
 # Error codes (blueprint ERROR table).
@@ -56,6 +59,7 @@ E_ROOM_FULL = "ROOM_FULL"
 E_OUT_OF_TURN = "OUT_OF_TURN"
 E_INVALID_GUESS = "INVALID_GUESS"
 E_STALE_TURN = "STALE_TURN"
+E_GAME_PAUSED = "GAME_PAUSED"      # move sent while a player is away
 
 ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,20}$")
 
@@ -195,6 +199,17 @@ def _is_player_list(value):
                and isinstance(p.get("alias"), str) for p in value)
 
 
+def _is_history(value):
+    """STATE_RESUME history: every turn played so far in this round."""
+    if not isinstance(value, list):
+        return False
+    return all(isinstance(h, dict) and _is_int(h.get("turn_id"))
+               and _is_int(h.get("player_number"))
+               and _is_str_or_none(h.get("guess"))
+               and _is_int_or_none(h.get("correct_position"))
+               and _is_int_or_none(h.get("wrong_position")) for h in value)
+
+
 def _is_leaderboard(value):
     if not isinstance(value, list):
         return False
@@ -243,6 +258,23 @@ SCHEMAS = {
                 "message": lambda v: isinstance(v, str),
                 "leaderboard": _is_leaderboard},
     REMATCH: {"play_again": lambda v: isinstance(v, bool)},
+    PLAYER_STATUS: {"event": lambda v: v in ("DISCONNECTED", "RECONNECTED"),
+                    "player_number": _is_int,
+                    "alias": lambda v: isinstance(v, str),
+                    "grace_seconds": _is_int_or_none,
+                    "message": lambda v: isinstance(v, str)},
+    STATE_RESUME: {"player_number": _is_int,
+                   "players": _is_player_list,
+                   "active_player": _is_int,
+                   "turn_id": _is_int,
+                   "turn_seconds": _is_int,
+                   "code_length": _is_int,
+                   "attempt_limit": _is_int,
+                   "counters": _is_player_counters,
+                   "history": _is_history,
+                   "leaderboard": _is_leaderboard,
+                   "paused": lambda v: isinstance(v, bool),
+                   "message": lambda v: isinstance(v, str)},
 }
 
 

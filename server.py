@@ -4,22 +4,31 @@ Usage:
     python3 server.py -h
     python3 server.py -p 8080
 
-Architecture (docs/concurrency_design.md):
+Architecture (docs/sprint_2_concurrency.md):
     A single thread runs a ``selectors`` event loop over the listening socket
     and every client socket (all non-blocking).  Because only one thread ever
     touches game state, no locks are needed.  Outgoing data is queued in a
     per-client buffer and written when the socket is writable.
 
-Game flow (docs/fsm_specifications.md):
+Game flow (docs/sprint_1_fsm.md):
     INIT -> WAITING_FOR_PLAYERS -> GAME_START -> PLAYER_TURN <-> EVALUATE_MOVE
          -> GAME_OVER -> REMATCH_WAIT -> (GAME_START | CLEANUP)
     CLEANUP -> WAITING_FOR_PLAYERS
+
+Stateful reconnection (Sprint 5):
+    PLAYER_TURN --(socket lost: EOF / ConnectionResetError / BrokenPipeError)
+        --> PAUSED   player marked TEMPORARILY_DISCONNECTED, board, scores,
+                     turn and remaining turn time held for the grace period
+    PAUSED --(CONNECT with the same alias)--> PLAYER_TURN  (STATE_RESUME)
+    PAUSED --(grace period expires)--> GAME_OVER (FORFEIT, CONNECTION_LOST)
+    An intentional ``quit`` (DISCONNECT message) still forfeits immediately.
 """
 
 import argparse
 import enum
 import json
 import logging
+import math
 import selectors
 import socket
 import sys
@@ -31,12 +40,21 @@ import protocol as proto
 BIND_ADDRESS = "0.0.0.0"   # listen on every interface (assignment spec)
 RECV_SIZE = 4096
 BACKLOG = 5
+GRACE_SECONDS = 60          # how long a dropped player's seat is held
+MIN_RESUME_SECONDS = 15     # turn time guaranteed after a resume
+
+# TCP keepalive so a silently dead peer (cable pulled, VM paused, 100%
+# packet loss) is noticed in ~25 s instead of hours.  Linux option names;
+# skipped on platforms that do not define them.
+KEEPALIVE_OPTIONS = (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5),
+                     ("TCP_KEEPCNT", 3))
+USER_TIMEOUT_MS = 30_000    # give up on unacknowledged data after 30 s
 
 log = logging.getLogger("server")
 
 
 class State(enum.Enum):
-    """FSM states from docs/fsm_specifications.md."""
+    """FSM states from docs/sprint_1_fsm.md."""
     INIT = "INIT"
     WAITING_FOR_PLAYERS = "WAITING_FOR_PLAYERS"
     GAME_START = "GAME_START"
@@ -45,6 +63,7 @@ class State(enum.Enum):
     GAME_OVER = "GAME_OVER"
     REMATCH_WAIT = "REMATCH_WAIT"
     CLEANUP = "CLEANUP"
+    PAUSED = "PAUSED"          # Sprint 5: a player is temporarily away
 
 
 class ClientConn:
@@ -73,9 +92,11 @@ class ClientConn:
 class GameServer:
     """Owns the listening socket, the selector, and the game FSM."""
 
-    def __init__(self, port, turn_seconds=game.TURN_SECONDS):
+    def __init__(self, port, turn_seconds=game.TURN_SECONDS,
+                 grace_seconds=GRACE_SECONDS):
         self.port = port
         self.turn_seconds = turn_seconds
+        self.grace_seconds = grace_seconds
         self.sel = selectors.DefaultSelector()
         self.listener = None
         self.state = State.INIT
@@ -83,6 +104,9 @@ class GameServer:
         self.round = None           # game.Round while a game is running
         self.deadline = None        # time.monotonic() turn deadline
         self.rematch_votes = set()  # player numbers that said yes
+        # Sprint 5: seats held for TEMPORARILY_DISCONNECTED players.
+        self.away = {}              # {player_number: grace deadline}
+        self.paused_remaining = None  # turn seconds left when paused
 
     # ------------------------------------------------------------------
     # Setup and main loop
@@ -96,24 +120,23 @@ class GameServer:
         self.listener.listen(BACKLOG)
         self.listener.setblocking(False)
         self.sel.register(self.listener, selectors.EVENT_READ, data=None)
-        log.info("Listening on %s:%d (turn limit %ds)",
-                 BIND_ADDRESS, self.port, self.turn_seconds)
+        log.info("Listening on %s:%d (turn limit %ds, reconnect grace %ds)",
+                 BIND_ADDRESS, self.port, self.turn_seconds,
+                 self.grace_seconds)
         self.set_state(State.WAITING_FOR_PLAYERS)
 
     def serve_forever(self):
         """Run the event loop until interrupted."""
         while True:
-            # Wake up for socket activity OR the turn deadline, whichever
-            # comes first.  No deadline (lobby) means block indefinitely.
-            timeout = None
-            if self.deadline is not None:
-                timeout = max(0.0, self.deadline - time.monotonic())
-
-            events = self.sel.select(timeout=timeout)
+            # Wake up for socket activity, the turn deadline or a
+            # reconnect grace deadline, whichever comes first.  No
+            # deadline (lobby) means block indefinitely.
+            events = self.sel.select(timeout=self.next_wakeup())
 
             # Check the deadline before handling any MOVE, so a guess that
             # arrives late is not accepted.
             self.check_turn_deadline()
+            self.check_grace_deadlines()
 
             for key, mask in events:
                 if key.data is None:
@@ -127,6 +150,16 @@ class GameServer:
 
             # Handling events may have run past the deadline as well.
             self.check_turn_deadline()
+            self.check_grace_deadlines()
+
+    def next_wakeup(self):
+        """Seconds until the nearest timer, or None if there is none."""
+        deadlines = list(self.away.values())
+        if self.deadline is not None:
+            deadlines.append(self.deadline)
+        if not deadlines:
+            return None
+        return max(0.0, min(deadlines) - time.monotonic())
 
     def shutdown(self):
         """Close every socket (used on Ctrl+C)."""
@@ -156,12 +189,14 @@ class GameServer:
         except BlockingIOError:
             return
         sock.setblocking(False)
+        enable_keepalive(sock)
         conn = ClientConn(sock, addr)
         self.sel.register(sock, selectors.EVENT_READ, data=conn)
         log.info("Accepted connection from %s:%d", addr[0], addr[1])
 
-        # A third client while both seats are taken is turned away.
-        if len(self.players) >= 2:
+        # A third client while both seats are *connected* is turned away.
+        # A held (away) seat stays open so its owner can rejoin.
+        if self.connected_count() >= 2:
             self.send_error(conn, proto.E_ROOM_FULL,
                             "Two players are already in the game.")
             conn.close_after_flush = True
@@ -173,7 +208,8 @@ class GameServer:
         except BlockingIOError:
             return                      # nothing to read after all
         except (ConnectionResetError, ConnectionAbortedError, OSError) as exc:
-            log.info("%s socket error: %s", conn.label(), exc)
+            log.info("%s socket error: %s (%s)", conn.label(),
+                     type(exc).__name__, exc)
             self.handle_departure(conn, "CONNECTION_LOST")
             return
 
@@ -202,7 +238,8 @@ class GameServer:
             return
         except (BrokenPipeError, ConnectionResetError,
                 ConnectionAbortedError, OSError) as exc:
-            log.info("%s send failed: %s", conn.label(), exc)
+            log.info("%s send failed: %s (%s)", conn.label(),
+                     type(exc).__name__, exc)
             self.handle_departure(conn, "CONNECTION_LOST")
             return
         del conn.outbox[:sent]
@@ -237,7 +274,7 @@ class GameServer:
 
     def send_error(self, conn, code, message):
         turn_id = None
-        if self.state == State.PLAYER_TURN and self.round:
+        if self.state in (State.PLAYER_TURN, State.PAUSED) and self.round:
             turn_id = self.round.turn_id
         self.send(conn, proto.ERROR,
                   {"code": code, "message": message, "turn_id": turn_id})
@@ -285,13 +322,25 @@ class GameServer:
             self.send_error(conn, proto.E_ALREADY_CONNECTED,
                             "You are already registered.")
             return
-        if self.state != State.WAITING_FOR_PLAYERS or len(self.players) >= 2:
-            self.send_error(conn, proto.E_ROOM_FULL,
-                            "Two players are already in the game.")
+
+        alias = payload["alias"]
+        held = self.find_away(alias)
+        if held is not None:
+            self.rejoin(conn, held)
+            return
+        if (self.state != State.WAITING_FOR_PLAYERS
+                or len(self.players) >= 2):
+            if self.away:
+                names = ", ".join(self.players[n].player.alias
+                                  for n in sorted(self.away))
+                text = (f"A game is in progress; only {names} may "
+                        f"rejoin it.")
+            else:
+                text = "Two players are already in the game."
+            self.send_error(conn, proto.E_ROOM_FULL, text)
             conn.close_after_flush = True
             return
 
-        alias = payload["alias"]
         taken = {c.player.alias.lower() for c in self.players.values()}
         if not proto.ALIAS_PATTERN.match(alias):
             self.send_error(conn, proto.E_INVALID_ALIAS,
@@ -314,6 +363,11 @@ class GameServer:
 
     def on_move(self, conn, payload):
         """PLAYER_TURN -> EVALUATE_MOVE -> (PLAYER_TURN | GAME_OVER)."""
+        if conn.player is not None and self.state == State.PAUSED:
+            self.send_error(conn, proto.E_GAME_PAUSED,
+                            "Game is paused until "
+                            f"{self.away_names()} reconnects.")
+            return
         if conn.player is None or self.state != State.PLAYER_TURN:
             self.send_error(conn, proto.E_INVALID_STATE,
                             "No game turn is active right now.")
@@ -475,7 +529,7 @@ class GameServer:
                         "leaderboard": game.leaderboard(
                             rnd.players.values())})
 
-        if len(self.players) == 2:
+        if self.connected_count() == 2:
             self.rematch_votes.clear()
             self.set_state(State.REMATCH_WAIT)
         else:
@@ -489,26 +543,161 @@ class GameServer:
         if conn.player is None:
             return                       # never registered; nothing else
         number = conn.number
+        if self.players.get(number) is not conn:
+            return                       # stale socket already replaced
         log.info("%s departed (%s) during %s", conn.label(), reason,
                  self.state.value)
+
+        # Sprint 5: an *unintentional* drop mid-game holds the seat.
+        if (reason == "CONNECTION_LOST" and self.grace_seconds > 0
+                and self.state in (State.PLAYER_TURN, State.PAUSED)):
+            self.hold_seat(conn)
+            return
+
         self.players.pop(number, None)
+        self.away.pop(number, None)
 
         if self.state == State.WAITING_FOR_PLAYERS:
             return                       # slot is simply freed
-        if self.state == State.PLAYER_TURN:
-            if self.players:             # opponent still here -> forfeit
-                winner = self.round.opponent_of(number)
-                why = "quit" if reason == "PLAYER_QUIT" else \
-                    "lost connection"
-                self.game_over("FORFEIT", winner, reason,
-                               f"{conn.player.alias} {why}; "
-                               f"{self.round.players[winner].alias} wins "
-                               f"by forfeit.")
-            else:                        # nobody left -> no winner
-                self.cleanup()
+        if self.state in (State.PLAYER_TURN, State.PAUSED):
+            why = "quit" if reason == "PLAYER_QUIT" else "lost connection"
+            self.end_for_departure(number, conn.player.alias, reason, why)
             return
         # REMATCH_WAIT (or any other post-game state)
         self.cleanup()
+
+    def end_for_departure(self, number, alias, reason, why):
+        """A player left a running game for good: forfeit or reset."""
+        winner = self.round.opponent_of(number) if self.round else None
+        winner_conn = self.players.get(winner)
+        if winner_conn is not None and not winner_conn.departed:
+            self.game_over("FORFEIT", winner, reason,
+                           f"{alias} {why}; "
+                           f"{self.round.players[winner].alias} wins "
+                           f"by forfeit.")
+        else:                            # nobody connected -> no winner
+            self.cleanup()
+
+    # ------------------------------------------------------------------
+    # Sprint 5: stateful disconnect / reconnect
+    # ------------------------------------------------------------------
+
+    def connected_count(self):
+        """Registered players whose socket is currently live."""
+        return sum(1 for c in self.players.values() if not c.departed)
+
+    def find_away(self, alias):
+        """Player number of a held seat registered under ``alias``."""
+        for number in self.away:
+            if self.players[number].player.alias.lower() == alias.lower():
+                return number
+        return None
+
+    def away_names(self):
+        return ", ".join(self.players[n].player.alias
+                         for n in sorted(self.away))
+
+    def hold_seat(self, conn):
+        """Mark a player TEMPORARILY_DISCONNECTED and freeze the game."""
+        number = conn.number
+        now = time.monotonic()
+        self.away[number] = now + self.grace_seconds
+        if self.state == State.PLAYER_TURN:
+            # Freeze the turn clock so nobody times out while paused.
+            left = (self.deadline - now) if self.deadline else 0
+            self.paused_remaining = max(0.0, left)
+            self.deadline = None
+            self.set_state(State.PAUSED)
+
+        rnd = self.round
+        log.info("%s marked TEMPORARILY_DISCONNECTED; holding game state "
+                 "for %ds", conn.label(), self.grace_seconds)
+        log.info("Preserved state: turn_id=%d active=P%d board=%d turns "
+                 "counters=%s turn_time_left=%.0fs", rnd.turn_id,
+                 rnd.active_player, len(rnd.history),
+                 json.dumps(rnd.counters(), separators=(",", ":")),
+                 self.paused_remaining or 0)
+        self.broadcast(proto.PLAYER_STATUS,
+                       {"event": "DISCONNECTED",
+                        "player_number": number,
+                        "alias": conn.player.alias,
+                        "grace_seconds": self.grace_seconds,
+                        "message": f"{conn.player.alias} lost connection. "
+                                   f"Game paused; waiting up to "
+                                   f"{self.grace_seconds}s for them to "
+                                   f"rejoin."})
+
+    def check_grace_deadlines(self):
+        """Forfeit any held seat whose grace period has run out."""
+        now = time.monotonic()
+        for number, deadline in sorted(self.away.items()):
+            if number not in self.away or now < deadline:
+                continue
+            conn = self.players.pop(number)
+            del self.away[number]
+            alias = conn.player.alias
+            log.info("P%d:%s did not reconnect within %ds; grace period "
+                     "expired", number, alias, self.grace_seconds)
+            self.end_for_departure(
+                number, alias, "CONNECTION_LOST",
+                f"did not reconnect within {self.grace_seconds}s")
+
+    def rejoin(self, conn, number):
+        """Attach a new socket to a held seat and resume the game."""
+        old = self.players[number]
+        conn.player = old.player             # same scores / session totals
+        self.players[number] = conn
+        del self.away[number]
+        log.info("Re-attached %s:%d to %s (session resumed)",
+                 conn.addr[0], conn.addr[1], conn.label())
+
+        if not self.away and self.state == State.PAUSED:
+            left = max(self.paused_remaining or 0, MIN_RESUME_SECONDS)
+            left = min(left, self.turn_seconds)
+            self.paused_remaining = None
+            self.set_state(State.PLAYER_TURN)
+            self.deadline = time.monotonic() + left
+            log.info("Turn %d resumed: Player %d to move (%ds)",
+                     self.round.turn_id, self.round.active_player, left)
+
+        for other_number, other in sorted(self.players.items()):
+            if other is not conn:
+                self.send(other, proto.PLAYER_STATUS,
+                          {"event": "RECONNECTED",
+                           "player_number": number,
+                           "alias": conn.player.alias,
+                           "grace_seconds": None,
+                           "message": f"{conn.player.alias} is back."})
+        self.send_state_resume()
+
+    def send_state_resume(self):
+        """Send every connected player the full game snapshot."""
+        rnd = self.round
+        if self.state == State.PAUSED:
+            seconds = self.paused_remaining or 0
+            message = (f"Game paused until {self.away_names()} "
+                       f"reconnects.")
+        else:
+            seconds = (self.deadline - time.monotonic()
+                       if self.deadline else self.turn_seconds)
+            message = "Game resumed."
+        roster = [{"player_number": n, "alias": rnd.players[n].alias}
+                  for n in (1, 2)]
+        for number, conn in sorted(self.players.items()):
+            self.send(conn, proto.STATE_RESUME,
+                      {"player_number": number,
+                       "players": roster,
+                       "active_player": rnd.active_player,
+                       "turn_id": rnd.turn_id,
+                       "turn_seconds": max(0, math.ceil(seconds)),
+                       "code_length": game.CODE_LENGTH,
+                       "attempt_limit": game.ATTEMPT_LIMIT,
+                       "counters": rnd.counters(),
+                       "history": rnd.history,
+                       "leaderboard": game.leaderboard(
+                           rnd.players.values()),
+                       "paused": self.state == State.PAUSED,
+                       "message": message})
 
     def cleanup(self):
         """CLEANUP: reset round data, keep the remaining player as P1."""
@@ -516,8 +705,11 @@ class GameServer:
         self.round = None
         self.deadline = None
         self.rematch_votes.clear()
+        self.away.clear()
+        self.paused_remaining = None
 
-        remaining = list(self.players.values())
+        # Held seats are dropped; only live sockets stay in the lobby.
+        remaining = [c for c in self.players.values() if not c.departed]
         self.players = {}
         for conn in remaining:
             conn.player.player_number = 1      # survivor becomes Player 1
@@ -529,6 +721,27 @@ class GameServer:
             self.send_lobby_wait(conn)
 
 
+def enable_keepalive(sock):
+    """Turn on aggressive TCP keepalive where the OS supports it."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for name, value in KEEPALIVE_OPTIONS:
+        option = getattr(socket, name, None)
+        if option is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+            except OSError:
+                pass
+    option = getattr(socket, "TCP_USER_TIMEOUT", None)
+    if option is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, option, USER_TIMEOUT_MS)
+        except OSError:
+            pass
+
+
 # ----------------------------------------------------------------------
 # Command line
 # ----------------------------------------------------------------------
@@ -538,7 +751,7 @@ def parse_args(argv=None):
         prog="server.py",
         description="Code-Breaker (Mastermind) game server. Listens on "
                     "0.0.0.0 for two players over TCP.",
-        epilog="example: python3 server.py -p 8080")
+        epilog="example: python3 server.py -p 8080 -g 60")
     parser.add_argument("-p", "--port", required=True, type=proto.port_type,
                         metavar="PORT",
                         help="listening port (1024-65535)")
@@ -546,9 +759,16 @@ def parse_args(argv=None):
                         default=game.TURN_SECONDS, metavar="SECONDS",
                         help="seconds allowed per turn "
                              f"(default {game.TURN_SECONDS})")
+    parser.add_argument("-g", "--grace-seconds", type=int,
+                        default=GRACE_SECONDS, metavar="SECONDS",
+                        help="seconds a dropped player has to reconnect "
+                             f"before forfeiting (default {GRACE_SECONDS};"
+                             " 0 = forfeit immediately)")
     args = parser.parse_args(argv)
     if args.turn_seconds < 1:
         parser.error("--turn-seconds must be at least 1")
+    if args.grace_seconds < 0:
+        parser.error("--grace-seconds cannot be negative")
     return args
 
 
@@ -557,7 +777,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [SERVER] %(message)s",
                         datefmt="%H:%M:%S")
-    server = GameServer(args.port, args.turn_seconds)
+    server = GameServer(args.port, args.turn_seconds, args.grace_seconds)
     try:
         server.start()
     except OSError as exc:

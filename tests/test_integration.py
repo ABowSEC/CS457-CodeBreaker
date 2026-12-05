@@ -7,6 +7,7 @@ limit, then drives two clients through the wire protocol.
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ sys.path.insert(0, ROOT)
 import protocol as proto  # noqa: E402
 
 TURN_SECONDS = 2
+GRACE_SECONDS = 4
 
 
 def free_port():
@@ -55,14 +57,22 @@ class TestClient:
     def close(self):
         self.sock.close()
 
+    def drop(self):
+        """Abrupt close (RST), like a killed client or dead link."""
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                             struct.pack("ii", 1, 0))
+        self.sock.close()
+
 
 class ServerTestCase(unittest.TestCase):
+    grace_seconds = GRACE_SECONDS
 
     def setUp(self):
         self.port = free_port()
         self.proc = subprocess.Popen(
             [sys.executable, os.path.join(ROOT, "server.py"),
-             "-p", str(self.port), "-t", str(TURN_SECONDS)],
+             "-p", str(self.port), "-t", str(TURN_SECONDS),
+             "-g", str(self.grace_seconds)],
             stderr=subprocess.PIPE, text=True)
         self.log = []
         threading.Thread(target=self._read_log, daemon=True).start()
@@ -205,10 +215,14 @@ class GameFlowTests(ServerTestCase):
                          ("FORFEIT", 1, "PLAYER_QUIT"))
         self.assertEqual(a.recv(proto.LOBBY_WAIT)["player_number"], 1)
 
-    def test_eof_is_connection_lost(self):
+    def test_eof_holds_seat_then_forfeits_after_grace(self):
         a, b = self.start_two()
         a.close()
-        over = b.recv(proto.GAME_OVER)
+        status = b.recv(proto.PLAYER_STATUS)
+        self.assertEqual((status["event"], status["player_number"]),
+                         ("DISCONNECTED", 1))
+        self.assertEqual(status["grace_seconds"], GRACE_SECONDS)
+        over = b.recv(proto.GAME_OVER)               # grace runs out
         self.assertEqual((over["winner"], over["reason"]),
                          (2, "CONNECTION_LOST"))
         lobby = b.recv(proto.LOBBY_WAIT)
@@ -243,6 +257,112 @@ class GameFlowTests(ServerTestCase):
         b.recv(proto.GAME_OVER)
         b.send(proto.REMATCH, {"play_again": False})
         self.assertEqual(a.recv(proto.LOBBY_WAIT)["alias"], "Alice")
+
+
+class ReconnectTests(ServerTestCase):
+    """Sprint 5: stateful disconnect and reconnect."""
+
+    def wrong_guess(self, secret):
+        return secret[1:] + secret[0]
+
+    def play_two_misses(self, a, b):
+        miss = self.wrong_guess(self.secret())
+        a.send(proto.MOVE, {"guess": miss, "turn_id": 1})
+        a.recv(proto.STATE_UPDATE)
+        b.recv(proto.STATE_UPDATE)
+        b.send(proto.MOVE, {"guess": miss, "turn_id": 2})
+        a.recv(proto.STATE_UPDATE)
+        b.recv(proto.STATE_UPDATE)
+        return miss
+
+    def test_reset_then_rejoin_resumes_full_state(self):
+        a, b = self.start_two()
+        miss = self.play_two_misses(a, b)            # turn 3, Alice to move
+        a.drop()
+        status = b.recv(proto.PLAYER_STATUS)
+        self.assertEqual((status["event"], status["alias"]),
+                         ("DISCONNECTED", "Alice"))
+        self._wait_for("ConnectionResetError")
+        self._wait_for("TEMPORARILY_DISCONNECTED")
+
+        # Opponent cannot play while the game is paused.
+        b.send(proto.MOVE, {"guess": miss, "turn_id": 3})
+        self.assertEqual(b.recv(proto.ERROR)["code"], proto.E_GAME_PAUSED)
+
+        # Turn clock is frozen: waiting longer than a turn skips nothing.
+        time.sleep(TURN_SECONDS + 0.5)
+
+        a2 = self.client()
+        a2.send(proto.CONNECT, {"alias": "alice"})   # case-insensitive
+        resume = a2.recv(proto.STATE_RESUME)
+        self.assertEqual(resume["player_number"], 1)
+        self.assertEqual((resume["turn_id"], resume["active_player"]),
+                         (3, 1))
+        self.assertFalse(resume["paused"])
+        self.assertEqual([h["guess"] for h in resume["history"]],
+                         [miss, miss])
+        self.assertEqual([c["attempt_count"] for c in resume["counters"]],
+                         [1, 1])
+        self.assertEqual([c["miss_turn"] for c in resume["counters"]],
+                         [0, 0])
+
+        self.assertEqual(b.recv(proto.PLAYER_STATUS)["event"],
+                         "RECONNECTED")
+        resume_b = b.recv(proto.STATE_RESUME)
+        self.assertEqual(resume_b["player_number"], 2)
+        self.assertEqual(resume_b["history"], resume["history"])
+
+        # The match simply continues on the same turn.
+        a2.send(proto.MOVE, {"guess": self.secret(), "turn_id": 3})
+        over = a2.recv(proto.GAME_OVER)
+        self.assertEqual((over["outcome"], over["winner"]), ("WIN", 1))
+        self.assertEqual(b.recv(proto.GAME_OVER), over)
+        self.assertEqual(over["players"][0]["attempt_count"], 2)
+
+    def test_stranger_cannot_take_held_seat(self):
+        a, b = self.start_two()
+        a.drop()
+        b.recv(proto.PLAYER_STATUS)
+        c = self.client()
+        c.send(proto.CONNECT, {"alias": "Mallory"})
+        err = c.recv(proto.ERROR)
+        self.assertEqual(err["code"], proto.E_ROOM_FULL)
+        self.assertIn("Alice", err["message"])
+
+    def test_both_drop_then_both_rejoin(self):
+        a, b = self.start_two()
+        a.drop()
+        b.recv(proto.PLAYER_STATUS)
+        b.drop()
+        self._wait_for("P2:Bob marked TEMPORARILY_DISCONNECTED")
+        a2 = self.client()
+        a2.send(proto.CONNECT, {"alias": "Alice"})
+        self.assertTrue(a2.recv(proto.STATE_RESUME)["paused"])
+        b2 = self.client()
+        b2.send(proto.CONNECT, {"alias": "Bob"})
+        self.assertEqual(a2.recv(proto.PLAYER_STATUS)["event"],
+                         "RECONNECTED")
+        self.assertFalse(a2.recv(proto.STATE_RESUME)["paused"])
+        self.assertFalse(b2.recv(proto.STATE_RESUME)["paused"])
+
+    def test_intentional_quit_still_forfeits_immediately(self):
+        a, b = self.start_two()
+        a.send(proto.DISCONNECT, {"reason": "quit"})
+        over = b.recv(proto.GAME_OVER)
+        self.assertEqual((over["winner"], over["reason"]),
+                         (2, "PLAYER_QUIT"))
+
+
+class NoGraceTests(ServerTestCase):
+    """-g 0 restores the Sprint 3 behaviour: drop = instant forfeit."""
+    grace_seconds = 0
+
+    def test_eof_forfeits_immediately(self):
+        a, b = self.start_two()
+        a.close()
+        over = b.recv(proto.GAME_OVER)
+        self.assertEqual((over["winner"], over["reason"]),
+                         (2, "CONNECTION_LOST"))
 
 
 if __name__ == "__main__":

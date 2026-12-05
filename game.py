@@ -76,6 +76,9 @@ class Round:
         self.turn_id = 1
         self.active_player = 1
         self.final_guess = None
+        # Every turn played this round, so a reconnecting player can be
+        # sent the whole board (Sprint 5 STATE_RESUME).
+        self.history = []
         for p in players.values():
             p.reset_round()
 
@@ -108,7 +111,13 @@ class Round:
         player.attempt_count += 1
         player.total_guesses += 1
         self.final_guess = guess
-        return score_guess(self.secret, guess)
+        correct, wrong = score_guess(self.secret, guess)
+        self.history.append({"turn_id": self.turn_id,
+                             "player_number": self.active_player,
+                             "guess": guess,
+                             "correct_position": correct,
+                             "wrong_position": wrong})
+        return correct, wrong
 
     def apply_timeout(self):
         """Record a missed turn for the active player.
@@ -117,6 +126,11 @@ class Round:
         A timeout consumes an attempt but is not a submitted guess.
         """
         player = self.players[self.active_player]
+        self.history.append({"turn_id": self.turn_id,
+                             "player_number": self.active_player,
+                             "guess": None,
+                             "correct_position": None,
+                             "wrong_position": None})
         player.miss_turn += 1
         if player.miss_turn >= MAX_MISSED_TURNS:
             return True

@@ -34,7 +34,7 @@
 ### 2.1 Message Transport & Serialization Format
 - **Transport Protocol:** TCP
 - **Serialization Format:** JSON (UTF-8)
-- **Framing Mechanism:** 4-byte unsigned big-endian length prefix (payload 1–16,384 bytes), no newline terminator. Full detail is in `docs/protocol_blueprint.md`.
+- **Framing Mechanism:** 4-byte unsigned big-endian length prefix (payload 1–16,384 bytes), no newline terminator. Full detail is in `docs/sprint_1_protocol.md`.
 
 ### 2.2 Message Schema Definitions
 
@@ -70,7 +70,7 @@
 ## 3. Game Behavior & Server Concurrency Architecture (Sprint 2 Deliverable)
 
 ### 3.1 Server Concurrency Strategy
-- **Architecture Choice:** Non-blocking I/O multiplexing with `selectors` (see `docs/concurrency_design.md`).
+- **Architecture Choice:** Non-blocking I/O multiplexing with `selectors` (see `docs/sprint_2_concurrency.md`).
 - **Synchronization Logic:** A single thread owns all game state, the player table and every socket, so no `threading.Lock` is needed. Each client has its own receive `FrameBuffer` and outgoing byte buffer. The selector watches for writability only while a buffer has data.
 
 ### 3.2 State & Score Synchronization Across Clients
@@ -82,7 +82,7 @@
 ## 4. Coding & AI Implementation Plan (Sprint 3)
 
 - **Permitted AI Tools:** Claude (Claude Code)
-- **AI Prompting & Constraint Strategy:** The prompts in `docs/ai_prompts.md` name `docs/protocol_blueprint.md` and `docs/fsm_specifications.md` as the authoritative specs. They forbid inventing messages, fields or behavior, and require the AI to stop and ask when the specs are incomplete. That rule caught a real gap: the FSM's REMATCH_WAIT and leaderboard had no protocol message. It was resolved by adding `REMATCH` and the `leaderboard` field to the blueprint before any code was written.
+- **AI Prompting & Constraint Strategy:** The prompts in `docs/ai_prompts.md` name `docs/sprint_1_protocol.md` and `docs/sprint_1_fsm.md` as the authoritative specs. They forbid inventing messages, fields or behavior, and require the AI to stop and ask when the specs are incomplete. That rule caught a real gap: the FSM's REMATCH_WAIT and leaderboard had no protocol message. It was resolved by adding `REMATCH` and the `leaderboard` field to the blueprint before any code was written.
 - **Implementation Risk Management:** The code is split into small modules so each part can be tested on its own:
   - `protocol.py`: framing and schema
   - `game.py`: pure rules

@@ -342,3 +342,56 @@ The client sends DISCONNECT before closing its socket. A lobby departure frees t
 TCP FIN/clean closure is detected when recv() returns b"". Stop reading that socket to prevent an infinite loop and discard any incomplete frame. ConnectionResetError, BrokenPipeError, and ConnectionAbortedError trigger the same departure handling. TCP RST may cause ConnectionResetError; failed sends may cause BrokenPipeError. Both trigger the same departure handling. Silent network drops may not be detected immediately, but the FSM’s turn-timeout rules eventually end the game if the player cannot submit valid moves.
 
 Handle each departure once. After the game, close client sockets, reset game data, and keep the listening socket open. If neither player remains before a result is recorded, clean up without a winner.
+
+---
+
+## Sprint 5 Additions: Stateful Disconnect & Reconnect
+
+An *unintentional* loss of the TCP connection during a game (EOF, `ConnectionResetError`, `BrokenPipeError`, keepalive timeout) no longer forfeits immediately. The server holds the seat for a grace period (default 60 s, `-g`). An intentional `DISCONNECT` (`quit`) still forfeits at once.
+
+**Reconnect handshake:** the returning client sends the ordinary `CONNECT` with the **same alias** (case-insensitive). The server attaches the new socket to the held player and answers with `STATE_RESUME`.
+
+### `PLAYER_STATUS` (Server -> Client)
+
+Sent to the other player when someone drops or returns.
+
+```json
+{"msg_type": "PLAYER_STATUS",
+ "payload": {"event": "DISCONNECTED", "player_number": 1, "alias": "Alice",
+             "grace_seconds": 60,
+             "message": "Alice lost connection. Game paused; waiting up to 60s for them to rejoin."}}
+```
+
+`event` is `DISCONNECTED` or `RECONNECTED`; `grace_seconds` is `null` for `RECONNECTED`.
+
+### `STATE_RESUME` (Server -> both Clients)
+
+Full snapshot sent to every connected player after a rejoin.
+
+```json
+{"msg_type": "STATE_RESUME",
+ "payload": {"player_number": 1,
+             "players": [{"player_number": 1, "alias": "Alice"},
+                         {"player_number": 2, "alias": "Bob"}],
+             "active_player": 1, "turn_id": 3, "turn_seconds": 118,
+             "code_length": 4, "attempt_limit": 10,
+             "counters": [{"player_number": 1, "attempt_count": 1, "miss_turn": 0},
+                          {"player_number": 2, "attempt_count": 1, "miss_turn": 0}],
+             "history": [{"turn_id": 1, "player_number": 1, "guess": "8360",
+                          "correct_position": 0, "wrong_position": 4},
+                         {"turn_id": 2, "player_number": 2, "guess": "8360",
+                          "correct_position": 0, "wrong_position": 4}],
+             "leaderboard": [...],
+             "paused": false,
+             "message": "Game resumed."}}
+```
+
+`turn_seconds` is the time remaining on the resumed turn (at least 15 s). `paused` is `true` if another player is still away. A skipped turn appears in `history` with `guess`, `correct_position` and `wrong_position` set to `null`.
+
+### New error code
+
+| Code | When |
+|---|---|
+| `GAME_PAUSED` | A `MOVE` arrives while the game is paused waiting for a reconnect |
+
+While a seat is held, a `CONNECT` with any other alias receives `ROOM_FULL`.

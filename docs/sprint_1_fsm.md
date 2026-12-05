@@ -73,3 +73,26 @@ REMATCH_WAIT: Both clients can choose to play again. If both agree server transi
 **DISCONNECT:** A player can intentionally leave by sending a DISCONNECT message. Unexpected disconnections can be detected through socket errors or TCP EOF (`b""`). During an active game, these conditions will be considered a forfeit, leading to GAME_OVER with the connected opponent as the winner. If neither player remains connected before a result is recorded, proceed to CLEANUP without a winner. During WAITING_FOR_PLAYERS, the disconnected player’s slot will be freed.
 
 The operating system handles the TCP FIN handshake. When `recv()` returns `b""`, the server stops reading from that socket and handles the player’s departure. If EOF occurs during an incomplete message header or payload, that incomplete message is discarded. Socket exceptions, including ConnectionResetError, BrokenPipeError, and ConnectionAbortedError, trigger the same departure handling. Each player’s disconnection is handled only once.
+---
+
+## Sprint 5 Addition:
+
+```mermaid
+stateDiagram-v2
+    PLAYER_TURN --> PAUSED: socket lost (EOF / ConnectionResetError / BrokenPipeError)
+    PAUSED --> PAUSED: second player also drops
+    PAUSED --> PLAYER_TURN: CONNECT with held alias (STATE_RESUME to both)
+    PAUSED --> GAME_OVER: grace period expires (FORFEIT, CONNECTION_LOST)
+    PAUSED --> GAME_OVER: remaining player sends DISCONNECT (FORFEIT, PLAYER_QUIT)
+    PLAYER_TURN --> GAME_OVER: DISCONNECT quit (immediate FORFEIT)
+```
+
+| From | Event | Action | To |
+|---|---|---|---|
+| PLAYER_TURN | Connection lost | Mark player TEMPORARILY_DISCONNECTED, save remaining turn time, stop turn timer, start 60 s grace timer, send `PLAYER_STATUS DISCONNECTED` to opponent | PAUSED |
+| PAUSED | `MOVE` from connected player | `ERROR GAME_PAUSED`, no state change | PAUSED |
+| PAUSED | `CONNECT` with a different alias | `ERROR ROOM_FULL`, close | PAUSED |
+| PAUSED | `CONNECT` with held alias | Attach socket to existing player, send `PLAYER_STATUS RECONNECTED` + `STATE_RESUME`; restart turn timer with saved time (min 15 s) once nobody is away | PLAYER_TURN |
+| PAUSED | Grace timer expires | Forfeit to the connected opponent (or reset if nobody is connected) | GAME_OVER / CLEANUP |
+
+Server flag `-g 0` disables the grace period, restoring the Sprint 3 behaviour (connection loss = immediate forfeit).

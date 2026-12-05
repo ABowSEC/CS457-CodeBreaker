@@ -70,6 +70,18 @@ class RoundTests(unittest.TestCase):
                           p1.total_guesses), (1, 1, 0))
         self.assertTrue(rnd.apply_timeout())      # second: forfeit
 
+    def test_history_records_guesses_and_skips(self):
+        rnd = self.make_round()
+        rnd.secret = "0123"
+        rnd.apply_guess("1230")
+        rnd.advance_turn(2)
+        rnd.apply_timeout()
+        self.assertEqual(rnd.history, [
+            {"turn_id": 1, "player_number": 1, "guess": "1230",
+             "correct_position": 0, "wrong_position": 4},
+            {"turn_id": 2, "player_number": 2, "guess": None,
+             "correct_position": None, "wrong_position": None}])
+
     def test_leaderboard_order(self):
         a, b = game.Player("A", 1), game.Player("B", 2)
         b.rounds_won = 1

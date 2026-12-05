@@ -12,10 +12,15 @@ Design:
       validates them, prints them, and updates shared client state.
     * The *main thread* only reads keyboard input, and only when input is
       actually needed (it is our turn, or a rematch question is open).
+    * Sprint 5: Ctrl+C drops the connection abruptly (TCP RST, no
+      DISCONNECT message) so the server holds our seat.  Re-running the
+      client with the same alias rejoins the game via STATE_RESUME.
+      Typing ``quit`` is still an intentional forfeit.
 """
 
 import argparse
 import socket
+import struct
 import sys
 import threading
 
@@ -25,6 +30,10 @@ RECV_SIZE = 4096
 CONNECT_TIMEOUT = 10        # seconds to wait for the TCP handshake
 
 LINE = "-" * 52
+
+
+class Abort(Exception):
+    """Ctrl+C: leave without a DISCONNECT so the seat is held."""
 
 
 class ClientState:
@@ -41,6 +50,7 @@ class ClientState:
         self.history = []          # [(turn, player, guess, cp, wp)]
         self.need_alias = False    # server rejected our alias
         self.alias = None
+        self.paused = False        # a player is temporarily disconnected
 
     def name(self, number):
         return self.aliases.get(number, f"Player {number}")
@@ -151,9 +161,41 @@ def handle_message(state, msg_type, p):
             render_scores(state, p["players"])
             render_turn_status(state, p["turn_seconds"])
 
+        elif msg_type == proto.PLAYER_STATUS:
+            if p["event"] == "DISCONNECTED":
+                state.paused = True
+                show(f"\n[!] {p['message']}")
+            else:
+                show(f"\n[+] {p['message']}")
+
+        elif msg_type == proto.STATE_RESUME:
+            state.my_number = p["player_number"]
+            state.aliases = {pl["player_number"]: pl["alias"]
+                             for pl in p["players"]}
+            state.turn_id = p["turn_id"]
+            state.active_player = p["active_player"]
+            state.history = [(h["turn_id"], h["player_number"], h["guess"],
+                              h["correct_position"], h["wrong_position"])
+                             for h in p["history"]]
+            state.phase = "PLAYING"
+            state.paused = p["paused"]
+            show("\n" + "=" * 52)
+            show(f" STATE_RESUME: {p['message']} You are Player "
+                 f"{state.my_number}.")
+            show("=" * 52)
+            render_board(state)
+            render_scores(state, p["counters"], p["attempt_limit"])
+            render_leaderboard(p["leaderboard"])
+            if state.paused:
+                show("\nGame paused; waiting for the other player...")
+            else:
+                render_turn_status(state, p["turn_seconds"])
+
         elif msg_type == proto.ERROR:
             show(f"\n[SERVER ERROR] {p['code']}: {p['message']}")
-            if p["code"] == proto.E_INVALID_ALIAS:
+            if p["code"] == proto.E_GAME_PAUSED:
+                state.paused = True
+            elif p["code"] == proto.E_INVALID_ALIAS:
                 state.need_alias = True
             elif p["code"] == proto.E_ROOM_FULL:
                 state.phase = "DONE"
@@ -211,6 +253,9 @@ def receiver(sock, state):
     with state.lock:
         if state.phase != "DONE":
             show("\nConnection to server closed.")
+            if state.phase == "PLAYING" and state.alias:
+                show("If this was a network drop, re-run the client with "
+                     f"'-a {state.alias}' to rejoin.")
         state.phase = "DONE"
         state.changed.notify_all()
 
@@ -227,8 +272,10 @@ def read_line(prompt):
     """input() that treats Ctrl+D / Ctrl+C / closed stdin as 'quit'."""
     try:
         line = input(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         return "quit"
+    except KeyboardInterrupt:
+        raise Abort()
     if not sys.stdin.isatty():
         print(line, flush=True)    # echo scripted input so logs show it
     return line
@@ -255,10 +302,11 @@ def wait_for_input_needed(state):
                 return "alias", None
             if state.phase == "GAME_OVER":
                 return "rematch", None
-            if (state.phase == "PLAYING"
+            if (state.phase == "PLAYING" and not state.paused
                     and state.active_player == state.my_number):
                 return "guess", state.turn_id
-            state.changed.wait()
+            # Short timeout keeps Ctrl+C responsive on every platform.
+            state.changed.wait(timeout=0.5)
 
 
 def play(sock, state, alias):
@@ -369,6 +417,20 @@ def connect(server_ip, port):
     return sock
 
 
+def drop_abruptly(sock):
+    """Close with SO_LINGER=0 so the kernel sends RST, not FIN.
+
+    The server then sees ConnectionResetError, exactly like a crashed
+    client or a dropped network path.
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                        struct.pack("ii", 1, 0))
+    except OSError:
+        pass
+    sock.close()
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.alias and not proto.ALIAS_PATTERN.match(args.alias):
@@ -377,7 +439,10 @@ def main(argv=None):
 
     server_ip = resolve_server(args.hostname)
     show(f"Resolved {args.hostname} -> {server_ip}")
-    alias = args.alias or ask_alias()
+    try:
+        alias = args.alias or ask_alias()
+    except Abort:
+        sys.exit(130)
     sock = connect(server_ip, args.port)
     show(f"Connected to {server_ip}:{args.port} as {alias}")
 
@@ -385,16 +450,29 @@ def main(argv=None):
     thread = threading.Thread(target=receiver, args=(sock, state),
                               daemon=True)
     thread.start()
+    abrupt = False
     try:
         play(sock, state, alias)
+    except (Abort, KeyboardInterrupt):
+        abrupt = True
+        with state.lock:
+            state.phase = "DONE"      # silence the receiver's message
+            name = state.alias or alias
+        show("\n[Ctrl+C] Connection dropped abruptly (TCP RST).")
+        show("To rejoin, run within the grace period:")
+        show(f"  python3 client.py -i {args.hostname} -p {args.port} "
+             f"-a {name}")
     except OSError:
         show("Lost connection to the server.")
     finally:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        sock.close()
+        if abrupt:
+            drop_abruptly(sock)
+        else:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
         thread.join(timeout=1)
 
 
