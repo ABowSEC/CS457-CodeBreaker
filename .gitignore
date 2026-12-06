@@ -28,5 +28,5 @@ dist/
 # Environment/secrets
 .env
 .env.*
-# Execution log (submitted separately)
+# Execution log
 docs/execution_log.md

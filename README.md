@@ -53,17 +53,16 @@ If the hostname cannot be resolved, the client prints a DNS troubleshooting hint
 | `protocol.py` | 4-byte length-prefix framing, JSON serialization, schema validation |
 | `game.py` | Pure game rules (secret, scoring, turns, timeouts, board history, leaderboard) |
 | `tests/` | Unit and integration tests |
-| `sprint_0_sow.md` | Statement of Work (Sprint 0) |
+| `docs/sprint_0_sow.md` | Statement of Work (Sprint 0) |
 | `docs/sprint_1_protocol.md` | Application protocol blueprint (Sprint 1, updated for Sprint 5) |
 | `docs/sprint_1_fsm.md` | Finite state machine specification (Sprint 1, updated for Sprint 5) |
 | `docs/sprint_2_concurrency.md` | Concurrency architecture (Sprint 2) |
 | `docs/sequence_diagram.md` | Message sequence diagram |
 | `docs/sprint_4_topology.yaml` | Exported CML topology (Sprint 4) |
 | `docs/sprint_4_network_report.pdf`, `docs/sprint_4_dns_lookup.pcap` | Sprint 4 network report and DNS capture |
-| `sprint_5_report.md` | Sprint 5 combined impairment, reconnection and architecture report |
-| `sprint_5_degraded_network.pcap` | Capture of gameplay under CML link impairment |
-| `sprint_5_video_walkthrough.mp4` | 10-minute narrated walkthrough (or link in the report) |
-| `screenshots/` | Figures used in the Sprint 5 report |
+| `docs/sprint_5_report.pdf` | Sprint 5 combined impairment, reconnection and architecture report |
+| `docs/sprint_5_degraded_network.pcap` | Capture of gameplay under CML link impairment (R1 Gi0/3 <-> Server) |
+| `docs/sprint_5_video_walkthrough.mp4` | Narrated 10-minute walkthrough (network explanation + gameplay demo) |
 
 ## Tests
 
